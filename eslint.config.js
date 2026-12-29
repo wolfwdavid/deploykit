@@ -121,7 +121,10 @@ export default tseslint.config(
 			'src/lib/core/rules.ts',
 			'src/lib/core/transforms.ts',
 			'src/lib/core/suggest.ts',
-			'src/lib/core/dryrun.ts'
+			'src/lib/core/dryrun.ts',
+			'src/lib/core/extract.ts',
+			'src/lib/core/sync.ts',
+			'src/lib/core/onboard.ts'
 		],
 		rules: {
 			'no-restricted-imports': [

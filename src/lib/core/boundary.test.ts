@@ -15,7 +15,7 @@ const inPage = (source: string) => `<script lang="ts">\n\t${source}\n</script>`;
 const probe = { timeout: 30000 };
 
 const core = (name: string) => `src/lib/core/${name}`;
-const MAPPING = ['table.ts', 'rules.ts', 'transforms.ts', 'suggest.ts', 'dryrun.ts'].map(core);
+const MAPPING = ['table.ts', 'rules.ts', 'transforms.ts', 'suggest.ts', 'dryrun.ts', 'extract.ts', 'sync.ts', 'onboard.ts'].map(core);
 const PAGE = 'src/routes/+page.svelte';
 const E2E = 'e2e/app.spec.ts';
 const IMPORTS = 'no-restricted-imports';
