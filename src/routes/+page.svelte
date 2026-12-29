@@ -1,10 +1,15 @@
 <script lang="ts">
 	import { CUSTOMERS } from '#lib/core/customers.ts';
 	import { dryRun, type DryRun } from '#lib/core/dryrun.ts';
+	import { extractNotes } from '#lib/core/extract.ts';
+	import { mergeExtracted, sendable } from '#lib/core/onboard.ts';
 	import { parseRules, type Transform } from '#lib/core/rules.ts';
 	import { TARGET_FIELDS } from '#lib/core/schemas.ts';
 	import { suggest } from '#lib/core/suggest.ts';
+	import { checkTarget, createApi, runSync, startSync, summarise } from '#lib/core/sync.ts';
 	import { toTable } from '#lib/core/table.ts';
+	import { EXTRACTED_FIELDS } from '#lib/data/patterns.ts';
+	import { BATCH_SIZE, MAX_ATTEMPTS, SCHEDULE } from '#lib/data/schedule.ts';
 	import { announce } from '#lib/ui/status.svelte.ts';
 
 	let form: HTMLFormElement | undefined = $state();
@@ -20,6 +25,29 @@
 		(result?.records ?? []).flatMap((record) => record.issues.map((issue) => ({ record, issue })))
 	);
 
+	// Extraction follows the customer, not the chosen source.
+	const notesSource = $derived(customer.sources.find((s) => s.format === 'notes'));
+	const notes = $derived(notesSource ? extractNotes(toTable(notesSource)) : null);
+	const found = $derived(
+		EXTRACTED_FIELDS.map(({ name }) => ({
+			name,
+			count: (notes ?? []).filter((note) => note[name] !== null).length
+		}))
+	);
+
+	function runOnce(records: ReturnType<typeof sendable>) {
+		const api = createApi();
+		const state = runSync(startSync(records.records), api, records.records, SCHEDULE);
+		return {
+			state,
+			heldBack: records.heldBack,
+			check: checkTarget(records.records, api, state),
+			counts: summarise(state, SCHEDULE)
+		};
+	}
+	let synced = $state.raw<ReturnType<typeof runOnce> | null>(null);
+	const words = (name: string) => name.replaceAll('_', ' ');
+
 	const OUTCOME = { mapped: 'mapped', warned: 'mapped with warnings', rejected: 'rejected' };
 
 	// Tells the browser tests that the form is live.
@@ -29,6 +57,7 @@
 
 	function shown() {
 		result = null;
+		synced = null;
 		refusals = [];
 		void announce(`Showing ${customer.name}, ${source.label}: ${table.rows.length} records.`);
 	}
@@ -66,6 +95,7 @@
 		if (!tabular) return;
 		try {
 			refusals = [];
+			synced = null;
 			const rules = suggestions.flatMap((suggestion) => suggestion.rule ?? []);
 			const parsed = parseRules(rules, table.columns);
 			if (!parsed.ok) {
@@ -74,12 +104,28 @@
 				void announce(`Rules refused: ${parsed.errors[0]}`);
 				return;
 			}
-			result = dryRun(table, parsed.rules);
+			const dry = dryRun(table, parsed.rules);
+			result = notes ? { ...dry, records: mergeExtracted(dry.records, notes) } : dry;
 			void announce(
 				`Dry run for ${customer.name}, ${source.label}: ${result.total} records: ${result.mapped} mapped, ${result.warned} mapped with warnings, ${result.rejected} rejected.`
 			);
 		} catch (error) {
 			void announce(`Dry run failed: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
+	// The mock API lives only for this one run. Focus is left where it is: on the button.
+	function sync() {
+		if (!result) return;
+		try {
+			synced = runOnce(sendable(customer.id, result.records));
+			const { check } = synced;
+			void announce(
+				`Sync for ${customer.name}: ${check.sent} records sent: ${check.once} in the target, ${check.failed} failed after retries, ${check.duplicates.length} duplicates, ${check.lost.length} lost.`
+			);
+		} catch (error) {
+			synced = null;
+			void announce(`Sync failed: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
 </script>
@@ -186,6 +232,54 @@
 	{/if}
 </section>
 
+<section aria-labelledby="notes-heading">
+	<h2 id="notes-heading">Extracted from notes</h2>
+	{#if notes}
+		<p>
+			Two fields are read from this customer's free-text account notes:
+			{#each EXTRACTED_FIELDS as field, index (field.name)}{index > 0 ? ' and ' : ' '}{field.name} ({field.meaning}){/each}.
+			Explicit patterns are used, written before the notes were read; no language model is involved.
+			The matched text is shown beside each value.
+		</p>
+		<ul>
+			{#each found as field (field.name)}
+				<li>{field.name}: {field.count} found, {notes.length - field.count} not found</li>
+			{/each}
+		</ul>
+		<!-- A scrolling region must take focus, or a keyboard user cannot scroll a wide table. -->
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+		<div class="scroll" role="region" aria-labelledby="notes-heading" tabindex="0">
+			<table>
+				<caption>Extracted from notes</caption>
+				<thead>
+					<tr>
+						<th scope="col">Row</th>
+						<th scope="col">Ref</th>
+						<th scope="col">Company</th>
+						<th scope="col">Matched text</th>
+						<th scope="col">Storage in MB</th>
+						<th scope="col">Matched text</th>
+					</tr>
+				</thead>
+				<tbody>
+					{#each notes as note (note.row)}
+						<tr>
+							<th scope="row">{note.row}</th>
+							<td>{note.ref}</td>
+							<td>{note.company?.value ?? 'not found'}</td>
+							<td>{note.company?.matched ?? ''}</td>
+							<td>{note.storage_mb?.value ?? 'not found'}</td>
+							<td>{note.storage_mb?.matched ?? ''}</td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+		</div>
+	{:else}
+		<p>This customer has no free-text notes.</p>
+	{/if}
+</section>
+
 {#if result}
 	<section aria-labelledby="dryrun-heading">
 		<h2 id="dryrun-heading">Dry run</h2>
@@ -234,6 +328,117 @@
 			</div>
 		{:else}
 			<p>No record needs attention.</p>
+		{/if}
+		{#if notes}
+			<p>
+				Where the mapping left company or storage_mb empty, the value extracted from this customer's
+				notes is added to the record with the same id before the records are counted here or sent.
+			</p>
+		{/if}
+	</section>
+
+	<section aria-labelledby="sync-heading">
+		<h2 id="sync-heading">Simulated sync</h2>
+		<p>
+			The API is an in-memory mock; nothing leaves this page. It fails on one fixed schedule of
+			timeouts, rate limits and one partial batch, the same for every customer. Records go in batches
+			of {BATCH_SIZE}, and a batch is tried at most {MAX_ATTEMPTS} times, waiting longer after each failure.
+			Time is a step counter, not a clock. A rejected record is not sent, and neither is a row that
+			repeats an earlier one.
+		</p>
+		<button type="button" onclick={sync}>Start sync</button>
+		{#if synced}
+			<table>
+				<caption>Sync counts</caption>
+				<thead>
+					<tr>
+						<th scope="col">Count</th>
+						<th scope="col">Value</th>
+					</tr>
+				</thead>
+				<tbody>
+					<tr><th scope="row">records sent</th><td>{synced.check.sent}</td></tr>
+					<tr><th scope="row">held back as repeats</th><td>{synced.heldBack}</td></tr>
+					<tr><th scope="row">in the target</th><td>{synced.check.once}</td></tr>
+					<tr><th scope="row">failed after retries</th><td>{synced.check.failed}</td></tr>
+					<tr><th scope="row">calls</th><td>{synced.counts.calls}</td></tr>
+					<tr><th scope="row">retries</th><td>{synced.counts.retries}</td></tr>
+					<tr><th scope="row">steps waited</th><td>{synced.counts.waited}</td></tr>
+					<tr><th scope="row">failed calls: timeout</th><td>{synced.counts.failedCalls.timeout}</td></tr>
+					<tr><th scope="row">failed calls: rate limited</th><td>{synced.counts.failedCalls.rate_limited}</td></tr>
+					<tr><th scope="row">failed calls: partial</th><td>{synced.counts.failedCalls.partial}</td></tr>
+					<tr><th scope="row">schedule entries not reached</th><td>{synced.counts.unreached}</td></tr>
+				</tbody>
+			</table>
+			<p>{synced.check.duplicates.length} duplicates, {synced.check.lost.length} lost of {synced.check.sent}</p>
+			<p>
+				A duplicate is a record in the target more than once. A lost record is one that was sent and
+				is neither in the target nor listed as failed.
+			</p>
+			{#if synced.check.duplicates.length > 0}
+				<p>Duplicate keys: {synced.check.duplicates.join(', ')}</p>
+			{/if}
+			{#if synced.check.lost.length > 0}
+				<p>Lost keys: {synced.check.lost.join(', ')}</p>
+			{/if}
+			{#if synced.state.failed.length > 0}
+				<table>
+					<caption>Failed after retries</caption>
+					<thead>
+						<tr>
+							<th scope="col">Row</th>
+							<th scope="col">Key</th>
+							<th scope="col">Cause</th>
+							<th scope="col">Attempts</th>
+						</tr>
+					</thead>
+					<tbody>
+						{#each synced.state.failed as item (item.key)}
+							<tr>
+								<th scope="row">{item.row}</th>
+								<td>{item.key}</td>
+								<td>{words(item.cause)}</td>
+								<td>{item.attempts}</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			{/if}
+			<!-- A scrolling region must take focus, or a keyboard user cannot scroll a wide table. -->
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<div class="scroll" role="region" aria-labelledby="sync-heading" tabindex="0">
+				<table>
+					<caption>Sync log</caption>
+					<thead>
+						<tr>
+							<th scope="col">Step</th>
+							<th scope="col">Call</th>
+							<th scope="col">Batch</th>
+							<th scope="col">Attempt</th>
+							<th scope="col">Records</th>
+							<th scope="col">Outcome</th>
+							<th scope="col">Written</th>
+							<th scope="col">Replayed</th>
+							<th scope="col">Wait</th>
+						</tr>
+					</thead>
+					<tbody>
+						{#each synced.state.log as entry (entry.call)}
+							<tr>
+								<th scope="row">{entry.step}</th>
+								<td>{entry.call}</td>
+								<td>{entry.batch}</td>
+								<td>{entry.attempt}</td>
+								<td>{entry.records}</td>
+								<td>{words(entry.outcome)}</td>
+								<td>{entry.written}</td>
+								<td>{entry.replayed}</td>
+								<td>{entry.wait}</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			</div>
 		{/if}
 	</section>
 {/if}
