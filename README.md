@@ -1,6 +1,6 @@
 # deploykit
 
-A browser-only tool that maps invented customers' messy exports onto one target schema and dry-runs the result. Today it is an empty shell: one prerendered page, with the build, lint, unit test and browser test pipeline that every later change ships through. It was not checked with a screen reader or in browsers other than Chromium. All data is invented; it describes no customer deployment.
+A browser-only tool that maps invented customers' messy exports onto one target schema. Today it shows three invented customers, each with 120 messy source records (a CSV export, a JSON API dump, and a CSV export with free-text account notes), beside the one target schema of 10 fields they all map onto. The records come from a seeded generator in the repository, so they are the same on every machine. Suggested mappings and the dry run are not built yet. It was not checked with a screen reader or in browsers other than Chromium. All data is invented; it describes no customer deployment.
 
 Live: https://wolfwdavid.github.io/deploykit/
 

@@ -25,6 +25,21 @@ const CORE_IMPORTS = {
 	message: 'Core is framework-free.'
 };
 
+const TRUTH_IMPORTS = {
+	group: ['**/truth.ts'],
+	message: 'Only report code and tests read the truth record.'
+};
+
+const GENERATOR_IMPORTS = {
+	group: ['**/generator.ts'],
+	message: 'Pages read the customer list, not the generator.'
+};
+
+const TRUTH_NAME = {
+	selector: 'Identifier[name=/^(truth|Truth|TRUTH)$/]',
+	message: 'Only the generator, truth.ts and tests name the truth record.'
+};
+
 export default tseslint.config(
 	{
 		ignores: [
@@ -89,6 +104,47 @@ export default tseslint.config(
 		files: ['src/lib/core/**/*.ts'],
 		rules: {
 			'no-restricted-imports': ['error', { patterns: [CORE_IMPORTS] }]
+		}
+	},
+	{
+		// Nothing in core but the generator, truth.ts and tests may read or name the truth record.
+		files: ['src/lib/core/**/*.ts'],
+		ignores: ['src/lib/core/generator.ts', 'src/lib/core/truth.ts', 'src/lib/core/**/*.test.ts'],
+		rules: {
+			'no-restricted-imports': ['error', { patterns: [CORE_IMPORTS, TRUTH_IMPORTS] }],
+			'no-restricted-syntax': ['error', ...CORE_SYNTAX, TRUTH_NAME]
+		}
+	},
+	{
+		files: [
+			'src/lib/core/table.ts',
+			'src/lib/core/rules.ts',
+			'src/lib/core/transforms.ts',
+			'src/lib/core/suggest.ts',
+			'src/lib/core/dryrun.ts'
+		],
+		rules: {
+			'no-restricted-imports': [
+				'error',
+				{
+					patterns: [
+						CORE_IMPORTS,
+						TRUTH_IMPORTS,
+						{
+							group: ['**/generator.ts', '**/customers.ts'],
+							message: 'Mapping and dry-run code sees only the table and the rules it is passed.'
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		// Pages, UI, data and the browser tests never read or name the truth record.
+		files: ['src/routes/**', 'src/lib/ui/**', 'src/lib/data/**', 'e2e/**'],
+		rules: {
+			'no-restricted-imports': ['error', { patterns: [TRUTH_IMPORTS, GENERATOR_IMPORTS] }],
+			'no-restricted-syntax': ['error', TRUTH_NAME]
 		}
 	}
 );

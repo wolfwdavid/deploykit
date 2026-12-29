@@ -46,10 +46,13 @@ async function headers(page: Page, caption: string): Promise<string[]> {
 		.evaluateAll((ths) => ths.map((th) => (th.textContent ?? '').trim()));
 }
 
+// The page also has a region labelled Source, so the selects are found by role and exact name.
+const select = (page: Page, name: string) => page.getByRole('combobox', { name, exact: true });
+
 async function choose(page: Page, customer: string, source?: string): Promise<void> {
 	await page.locator('form[data-ready]').waitFor();
-	await page.getByLabel('Customer').selectOption({ label: customer });
-	if (source !== undefined) await page.getByLabel('Source').selectOption({ label: source });
+	await select(page, 'Customer').selectOption({ label: customer });
+	if (source !== undefined) await select(page, 'Source').selectOption({ label: source });
 }
 
 // The cells of one named column of the source table.
@@ -71,7 +74,7 @@ const VIEWS: [string, string][] = [
 ];
 
 const optionTexts = (page: Page, label: string) =>
-	page.getByLabel(label).locator('option').allTextContents();
+	select(page, label).locator('option').allTextContents();
 
 test('loads under the base path with the invented-data notice', async ({ page }) => {
 	await page.goto('./');
