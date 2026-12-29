@@ -411,3 +411,185 @@ test('the dry run is the same after a reload', async ({ page }) => {
 	await dryRun(page, QUILL, 'JSON API dump');
 	expect(await page.getByRole('status').innerText()).toBe(before);
 });
+
+const NO_NOTES = 'This customer has no free-text notes.';
+
+test('every note is listed with what was extracted and the matched text', async ({ page }) => {
+	await page.goto('./');
+	await choose(page, MARROWBY, 'Account notes');
+	const notes = (await rows(page, 'Source records')).length;
+	expect(notes).toBeGreaterThan(0);
+	expect(await headers(page, 'Extracted from notes')).toEqual([
+		'Row',
+		'Ref',
+		'Company',
+		'Matched text',
+		'Storage in MB',
+		'Matched text'
+	]);
+	const body = await rows(page, 'Extracted from notes');
+	expect(body).toHaveLength(notes);
+	const found = { company: 0, storage_mb: 0 };
+	for (const [row, ref, company, companyText, storage, storageText] of body) {
+		expect(row).toMatch(/^\d+$/);
+		expect(ref).not.toBe('');
+		if (company === 'not found') expect(companyText).toBe('');
+		else {
+			expect(company).not.toBe('');
+			expect(companyText).not.toBe('');
+			found.company++;
+		}
+		if (storage === 'not found') expect(storageText).toBe('');
+		else {
+			expect(storage).toMatch(/^\d+$/);
+			expect(storageText).not.toBe('');
+			found.storage_mb++;
+		}
+	}
+	for (const field of ['company', 'storage_mb'] as const) {
+		const line = await page.getByText(new RegExp(`^${field}: \\d+ found, \\d+ not found$`)).innerText();
+		const [yes, no] = (line.match(/\d+/g) ?? []).map(Number);
+		expect(yes).toBe(found[field]);
+		expect(yes + no).toBe(notes);
+	}
+	// The section follows the customer, not the chosen source.
+	await choose(page, MARROWBY, 'CSV export');
+	expect(await rows(page, 'Extracted from notes')).toEqual(body);
+});
+
+test('a customer without notes says so', async ({ page }) => {
+	await page.goto('./');
+	for (const customer of [TALLOW, QUILL]) {
+		await choose(page, customer);
+		await expect(page.getByText(NO_NOTES)).toBeVisible();
+		await expect(page.getByRole('table', { name: 'Extracted from notes' })).toHaveCount(0);
+	}
+	await choose(page, MARROWBY);
+	await expect(page.getByText(NO_NOTES)).toHaveCount(0);
+});
+
+const SYNC =
+	/^Sync for (.+): (\d+) records sent: (\d+) in the target, (\d+) failed after retries, (\d+) duplicates, (\d+) lost\.$/;
+const CHECK = /^(\d+) duplicates, (\d+) lost of (\d+)$/;
+
+// Runs the dry run and the sync and returns the announcement.
+async function sync(page: Page, customer: string, source: string): Promise<string> {
+	await choose(page, customer, source);
+	await dryRun(page, customer, source);
+	await page.getByRole('button', { name: 'Start sync' }).click();
+	const status = page.getByRole('status');
+	await expect(status).toHaveText(SYNC);
+	return (await status.innerText()).trim();
+}
+
+// The value beside a label in the sync counts table.
+async function count(page: Page, label: string): Promise<number> {
+	const row = (await rows(page, 'Sync counts')).find(([name]) => name === label);
+	expect(row, label).toBeDefined();
+	expect(row?.[1]).toMatch(/^\d+$/);
+	return Number(row?.[1]);
+}
+
+test('the sync log lists every call in step order with its faults and retries', async ({ page }) => {
+	await page.goto('./');
+	const seen = new Set<string>();
+	for (const [customer, source] of TABULAR) {
+		await sync(page, customer, source);
+		expect(await headers(page, 'Sync log')).toEqual([
+			'Step',
+			'Call',
+			'Batch',
+			'Attempt',
+			'Records',
+			'Outcome',
+			'Written',
+			'Replayed',
+			'Wait'
+		]);
+		const log = await rows(page, 'Sync log');
+		expect(log.length).toBeGreaterThan(0);
+		let step = 0;
+		log.forEach(([at, call, batch, attempt, records, outcome, written, replayed, wait], index) => {
+			for (const cell of [at, batch, records, written, replayed, wait]) expect(cell).toMatch(/^\d+$/);
+			expect(Number(at)).toBeGreaterThanOrEqual(step);
+			step = Number(at);
+			expect(Number(call)).toBe(index + 1);
+			expect(Number(attempt)).toBeGreaterThanOrEqual(1);
+			expect(Number(attempt)).toBeLessThanOrEqual(4);
+			expect(['ok', 'partial', 'timeout', 'rate limited']).toContain(outcome);
+			seen.add(outcome);
+		});
+	}
+	expect([...seen].sort()).toEqual(['ok', 'partial', 'rate limited', 'timeout']);
+});
+
+test('the sync counts add up and the check line reports duplicates and losses', async ({ page }) => {
+	await page.goto('./');
+	for (const [customer, source] of TABULAR) {
+		await sync(page, customer, source);
+		const sent = await count(page, 'records sent');
+		expect((await count(page, 'in the target')) + (await count(page, 'failed after retries'))).toBe(sent);
+		expect(await count(page, 'calls')).toBe((await rows(page, 'Sync log')).length);
+		for (const label of ['held back as repeats', 'retries', 'steps waited', 'schedule entries not reached']) {
+			await count(page, label);
+		}
+		const line = await page.getByText(CHECK).innerText();
+		expect(Number(CHECK.exec(line.trim())?.[3])).toBe(sent);
+	}
+});
+
+test('every record that ran out of attempts is listed with row, key and cause', async ({ page }) => {
+	await page.goto('./');
+	for (const [customer, source] of TABULAR) {
+		await sync(page, customer, source);
+		const failed = await count(page, 'failed after retries');
+		const listed = page.getByRole('table', { name: 'Failed after retries' });
+		if (failed === 0) {
+			await expect(listed).toHaveCount(0);
+			continue;
+		}
+		expect(await headers(page, 'Failed after retries')).toEqual(['Row', 'Key', 'Cause', 'Attempts']);
+		const body = await rows(page, 'Failed after retries');
+		expect(body).toHaveLength(failed);
+		for (const [row, key, cause, attempts] of body) {
+			expect(row).toMatch(/^\d+$/);
+			expect(key).not.toBe('');
+			expect(['timeout', 'rate limited', 'not processed']).toContain(cause);
+			expect(attempts).toBe('4');
+		}
+		expect(new Set(body.map((row) => row[1])).size).toBe(failed);
+	}
+});
+
+test('the sync result is announced and is the same after a reload', async ({ page }) => {
+	await page.goto('./');
+	for (const [customer, source] of TABULAR) {
+		const first = await sync(page, customer, source);
+		expect(SYNC.exec(first)?.[1]).toBe(customer);
+		await expect(page.getByRole('status')).toHaveCount(1);
+		await expect(page.getByRole('button', { name: 'Start sync' })).toBeFocused();
+		const log = await rows(page, 'Sync log');
+		const counts = await rows(page, 'Sync counts');
+		await page.reload();
+		expect(await sync(page, customer, source)).toBe(first);
+		expect(await rows(page, 'Sync log')).toEqual(log);
+		expect(await rows(page, 'Sync counts')).toEqual(counts);
+	}
+});
+
+test('no sync before a dry run or on the notes source', async ({ page }) => {
+	await page.goto('./');
+	const start = page.getByRole('button', { name: 'Start sync' });
+	for (const [customer, source] of TABULAR) {
+		await choose(page, customer, source);
+		await expect(start).toHaveCount(0);
+		await dryRun(page, customer, source);
+		await expect(start).toHaveCount(1);
+	}
+	await choose(page, MARROWBY, 'Account notes');
+	await expect(start).toHaveCount(0);
+	// Changing the customer clears a sync result.
+	await sync(page, TALLOW, 'CSV export');
+	await choose(page, QUILL);
+	await expect(page.getByRole('table', { name: 'Sync log' })).toHaveCount(0);
+});
