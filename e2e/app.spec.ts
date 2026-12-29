@@ -227,7 +227,179 @@ test('no expected record is shown', async ({ page }) => {
 	for (const [customer, source] of VIEWS) {
 		await choose(page, customer, source);
 		expect(await page.locator('main').innerText()).not.toMatch(
-			/\bexpected\b|\btruth\b|\bduplicate\b|\bconflict/i
+			/\bexpected\b|\btruth\b/i
 		);
 	}
+});
+
+const TABULAR = VIEWS.filter(([, source]) => source !== 'Account notes');
+const FIELDS = [
+	'external_id',
+	'first_name',
+	'last_name',
+	'email',
+	'company',
+	'plan',
+	'monthly_fee_cents',
+	'storage_mb',
+	'start_date',
+	'country'
+];
+const DRY_RUN =
+	/^Dry run for (.+), (.+): 120 records: (\d+) mapped, (\d+) mapped with warnings, (\d+) rejected\.$/;
+
+// Runs the dry run and returns the announced counts: mapped, warned, rejected.
+async function dryRun(page: Page, customer: string, source: string): Promise<number[]> {
+	await page.getByRole('button', { name: 'Run dry run' }).click();
+	const status = page.getByRole('status');
+	await expect(status).toHaveText(DRY_RUN);
+	const match = DRY_RUN.exec((await status.innerText()).trim());
+	expect(match?.[1]).toBe(customer);
+	expect(match?.[2]).toBe(source);
+	return [Number(match?.[3]), Number(match?.[4]), Number(match?.[5])];
+}
+
+test('a suggested mapping with reasons for every target field', async ({ page }) => {
+	await page.goto('./');
+	for (const [customer, source] of TABULAR) {
+		await choose(page, customer, source);
+		expect(await headers(page, 'Suggested mapping')).toEqual([
+			'Target field',
+			'Source column',
+			'Transform',
+			'Reason'
+		]);
+		const columns = (await headers(page, 'Source records')).slice(1);
+		const body = await rows(page, 'Suggested mapping');
+		expect(body.map((row) => row[0])).toEqual(FIELDS);
+		for (const [field, column, transform, reason] of body) {
+			expect(reason).not.toBe('');
+			if (column === 'Unmapped') {
+				expect(transform).toBe('none');
+				expect(reason).toBe('no header or value evidence');
+			} else expect(columns, `${customer} ${field}`).toContain(column);
+		}
+		if (customer === MARROWBY) {
+			expect(body[FIELDS.indexOf('company')][1]).toBe('Unmapped');
+			expect(body[FIELDS.indexOf('storage_mb')][1]).toBe('Unmapped');
+		}
+	}
+});
+
+test('notes have no columns to map', async ({ page }) => {
+	await page.goto('./');
+	await choose(page, MARROWBY, 'Account notes');
+	await expect(page.getByText('Notes are free text; they have no columns to map.')).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Run dry run' })).toHaveCount(0);
+});
+
+test('a dry run accounts for every record', async ({ page }) => {
+	await page.goto('./');
+	for (const [customer, source] of TABULAR) {
+		await choose(page, customer, source);
+		const [mapped, warned, rejected] = await dryRun(page, customer, source);
+		expect(mapped + warned + rejected).toBe(120);
+		expect(await rows(page, 'Dry run outcome')).toEqual([
+			['mapped', String(mapped)],
+			['mapped with warnings', String(warned)],
+			['rejected', String(rejected)],
+			['total', '120']
+		]);
+	}
+});
+
+test('every record needing attention is listed with field and reason', async ({ page }) => {
+	await page.goto('./');
+	for (const [customer, source] of TABULAR) {
+		await choose(page, customer, source);
+		const [, warned, rejected] = await dryRun(page, customer, source);
+		if (warned + rejected === 0) {
+			await expect(page.getByText('No record needs attention.')).toBeVisible();
+			continue;
+		}
+		expect(await headers(page, 'Records needing attention')).toEqual([
+			'Row',
+			'Outcome',
+			'Field',
+			'Reason',
+			'Clashes with'
+		]);
+		const body = await rows(page, 'Records needing attention');
+		const rejectedRows = new Set<string>();
+		const warnedRows = new Set<string>();
+		for (const [row, outcome, field, reason, clashes] of body) {
+			expect(['mapped with warnings', 'rejected']).toContain(outcome);
+			(outcome === 'rejected' ? rejectedRows : warnedRows).add(row);
+			expect(FIELDS).toContain(field);
+			expect(reason).not.toBe('');
+			const clash = /^(?:duplicate of|conflicts with) row (\d+)/.exec(reason);
+			if (clash) {
+				expect(clashes).toBe(`row ${clash[1]}`);
+				expect(Number(clash[1])).toBeGreaterThanOrEqual(1);
+				expect(Number(clash[1])).toBeLessThanOrEqual(120);
+			} else expect(clashes).toBe('none');
+		}
+		expect(rejectedRows.size).toBe(rejected);
+		expect([...warnedRows].filter((row) => !rejectedRows.has(row))).toHaveLength(warned);
+	}
+});
+
+test('picking another customer clears the dry run and is announced', async ({ page }) => {
+	await page.goto('./');
+	await choose(page, TALLOW);
+	await dryRun(page, TALLOW, 'CSV export');
+	await expect(page.getByRole('table', { name: 'Dry run outcome' })).toHaveCount(1);
+	await choose(page, QUILL);
+	await expect(page.getByRole('status')).toHaveText(
+		'Showing Quillfeather Labs, JSON API dump: 120 records.'
+	);
+	await expect(page.getByRole('table', { name: 'Dry run outcome' })).toHaveCount(0);
+});
+
+test('mapping and dry run from the keyboard alone', async ({ page }) => {
+	await page.goto('./');
+	await page.locator('form[data-ready]').waitFor();
+	const outlined = () =>
+		page.evaluate(() => {
+			const style = getComputedStyle(document.activeElement ?? document.body);
+			return style.outlineStyle !== 'none' && style.outlineWidth !== '0px';
+		});
+	const focused = (locator: ReturnType<typeof select>) =>
+		locator.evaluate((element) => element === document.activeElement);
+
+	const customer = select(page, 'Customer');
+	for (let i = 0; i < 10 && !(await focused(customer)); i++) await page.keyboard.press('Tab');
+	await expect(customer).toBeFocused();
+	expect(await outlined()).toBe(true);
+	await page.keyboard.press('ArrowDown');
+
+	await page.keyboard.press('Tab');
+	await expect(select(page, 'Source')).toBeFocused();
+	expect(await outlined()).toBe(true);
+
+	await page.keyboard.press('Tab');
+	const button = page.getByRole('button', { name: 'Run dry run' });
+	await expect(button).toBeFocused();
+	expect(await outlined()).toBe(true);
+
+	await page.keyboard.press('Enter');
+	await expect(page.getByRole('status')).toHaveText(DRY_RUN);
+	await expect(button).toBeFocused();
+});
+
+test('one status region', async ({ page }) => {
+	await page.goto('./');
+	await expect(page.locator('[role="status"]')).toHaveCount(1);
+	await expect(page.locator('[aria-live], [role="alert"]')).toHaveCount(0);
+});
+
+test('the dry run is the same after a reload', async ({ page }) => {
+	await page.goto('./');
+	await choose(page, QUILL);
+	await dryRun(page, QUILL, 'JSON API dump');
+	const before = await page.getByRole('status').innerText();
+	await page.reload();
+	await choose(page, QUILL);
+	await dryRun(page, QUILL, 'JSON API dump');
+	expect(await page.getByRole('status').innerText()).toBe(before);
 });
