@@ -390,7 +390,15 @@ test('mapping and dry run from the keyboard alone', async ({ page }) => {
 test('one status region', async ({ page }) => {
 	await page.goto('./');
 	await expect(page.locator('[role="status"]')).toHaveCount(1);
-	await expect(page.locator('[aria-live], [role="alert"]')).toHaveCount(0);
+	// The framework adds its own route announcer, which only speaks on a navigation between pages.
+	// This app has one page: nothing else may be a live region, and that announcer must stay silent.
+	await choose(page, QUILL);
+	await dryRun(page, QUILL, 'JSON API dump');
+	await expect(
+		page.locator('[aria-live]:not(#svelte-announcer), [role="alert"]')
+	).toHaveCount(0);
+	await expect(page.locator('#svelte-announcer')).toHaveText('');
+	await expect(page.locator('[role="status"]')).toHaveCount(1);
 });
 
 test('the dry run is the same after a reload', async ({ page }) => {
